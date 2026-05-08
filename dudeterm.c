@@ -197,3 +197,34 @@ bool x11_setup(struct X11 *x11) {
 
   return true;
 }
+
+bool spawn(struct PTY *pty) {
+  pid_t p;
+  char *env[] = {"TERM=dumb", NULL};
+
+  p = fork();
+  if (p == 0) {
+    close(pty->master);
+
+    // Create a new session, become leader
+    setsid();
+    if (ioctl(pty->slave, TIOCSCTTY, NULL) == -1) {
+      perror("ioctl(TIOCSCTTY)");
+      return false;
+    }
+
+    dup2(pty->slave, 0);
+    dup2(pty->slave, 1);
+    dup2(pty->slave, 2);
+    close(pty->slave);
+
+    execle(SHELL, "-" SHELL, (char *)NULL, env);
+    return false;
+  } else if (p > 0) {
+    close(pty->slave);
+    return true;
+  }
+
+  perror("fork");
+  return false;
+}
