@@ -6,6 +6,7 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/ioctl.h>
 #include <sys/select.h>
 #include <sys/stat.h>
@@ -227,4 +228,100 @@ bool spawn(struct PTY *pty) {
 
   perror("fork");
   return false;
+}
+
+int run(struct PTY *pty, struct X11 *x11) {
+  int i, maxfd;
+  fd_set readable;
+  XEvent ev;
+  char buf[1];
+  bool just_wrapped = false;
+
+  maxfd = pty->master > x11->fd ? pty->master : x11->fd;
+
+  for (;;) {
+    FD_ZERO(&readable);
+    FD_SET(pty->master, &readable);
+    FD_SET(x11->fd, &readable);
+
+    if (select(maxfd + 1, &readable, NULL, NULL, NULL) == -1) {
+      perror("select");
+      return 1;
+    }
+
+    if (FD_ISSET(pty->master, &readable)) {
+      if (read(pty->master, buf, 1) <= 0) {
+        fprintf(stderr, "Nothing to read from child: ");
+        perror(NULL);
+        return 1;
+      }
+
+      if (buf[0] == '\r') {
+        x11->buf_x = 0;
+      } else {
+        if (buf[0] != '\n') {
+          x11->buf[x11->buf_y * x11->buf_w + x11->buf_x] = buf[0];
+          x11->buf_x++;
+
+          if (x11->buf_x >= x11->buf_w) {
+            x11->buf_x = 0;
+            x11->buf_y++;
+            just_wrapped = true;
+          } else
+            just_wrapped = false;
+        } else if (!just_wrapped) {
+          // We read a newline and we did not just go to the next line
+          x11->buf_y++;
+          just_wrapped = false;
+        }
+
+        // if the next line is outside buffer
+        if (x11->buf_y >= x11->buf_h) {
+          memmove(x11->buf, &x11->buf[x11->buf_w],
+                  x11->buf_w * (x11->buf_h - 1));
+          x11->buf_y = x11->buf_h - 1;
+
+          for (i = 0; i < x11->buf_w; i++)
+            x11->buf[x11->buf_y * x11->buf_w + i] = 0;
+        }
+      }
+
+      x11_redraw(x11);
+    }
+
+    if (FD_ISSET(x11->fd, &readable)) {
+      while (XPending(x11->dpy)) {
+        XNextEvent(x11->dpy, &ev);
+        switch (ev.type) {
+        case Expose:
+          x11_redraw(x11);
+          break;
+        case KeyPress:
+          x11_key(&ev.xkey, pty);
+          break;
+        }
+      }
+    }
+  }
+
+  return 0;
+}
+
+int main() {
+  struct PTY pty;
+  struct X11 x11;
+
+  if (!x11_setup(&x11))
+    return 1;
+
+  if (!pt_pair(&pty))
+    return 1;
+
+  if (!term_set_size(&pty, &x11))
+    return 1;
+
+  if (!spawn(&pty))
+    return 1;
+
+  return run(&pty, &x11);
 }
