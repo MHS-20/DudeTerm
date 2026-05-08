@@ -52,3 +52,39 @@ bool term_set_size(struct PTY *pty, struct X11 *x11) {
 
   return true;
 }
+
+bool pt_pair(struct PTY *pty) {
+  char *slave_name;
+
+  // open master
+  pty->master = posix_openpt(O_RDWR | O_NOCTTY);
+  if (pty->master == -1) {
+    perror("posix_openpt");
+    return false;
+  }
+
+  if (grantpt(pty->master) == -1) {
+    perror("grantpt");
+    return false;
+  }
+
+  if (unlockpt(pty->master) == -1) {
+    perror("grantpt");
+    return false;
+  }
+
+  slave_name = ptsname(pty->master);
+  if (slave_name == NULL) {
+    perror("ptsname");
+    return false;
+  }
+
+  // open slave
+  pty->slave = open(slave_name, O_RDWR | O_NOCTTY);
+  if (pty->slave == -1) {
+    perror("open(slave_name)");
+    return false;
+  }
+
+  return true;
+}
