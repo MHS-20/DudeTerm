@@ -1,7 +1,7 @@
 #define _XOPEN_SOURCE 600
 #define _DEFAULT_SOURCE
+#include <X11/Xft/Xft.h>
 #include <X11/Xlib.h>
-#include <X11/Xutil.h>
 #include <ctype.h>
 #include <fcntl.h>
 #include <stdbool.h>
@@ -15,6 +15,18 @@
 #include <termios.h>
 #include <unistd.h>
 #define SHELL "/bin/bash"
+
+/* --- Zoom levels: bitmap fonts from small to large --- */
+#define ZOOM_DEFAULT 2
+#define ZOOM_MIN 0
+#define ZOOM_MAX 5
+
+static const char *zoom_fonts[] = {
+    "monospace:size=8",  "monospace:size=10", "monospace:size=12",
+    "monospace:size=14", "monospace:size=18", "monospace:size=24",
+};
+
+static int current_font = 1;
 
 struct PTY {
   int master, slave;
@@ -31,8 +43,13 @@ struct X11 {
   unsigned long col_fg, col_bg;
   int w, h;
 
-  XFontStruct *xfont;
-  int font_width, font_height;
+  XftFont *xfont;
+  XftDraw *xdraw;
+  XftColor col_xft_fg;
+
+  int font_width;
+  int font_height;
+  int zoom_level;
 
   char *buf; // grid
   int buf_w, buf_h;
@@ -90,12 +107,111 @@ bool pt_pair(struct PTY *pty) {
   return true;
 }
 
-void x11_key(XKeyEvent *ev, struct PTY *pty) {
+/* Load a bitmap font for the given zoom level, update font metrics. */
+bool x11_set_font(struct X11 *x11, int zoom_level) {
+  if (zoom_level < ZOOM_MIN || zoom_level > ZOOM_MAX)
+    return false;
+
+  XftFont *new_font =
+      XftFontOpenName(x11->dpy, x11->screen, zoom_fonts[zoom_level]);
+  if (!new_font) {
+    fprintf(stderr, "Could not load font: %s\n", zoom_fonts[zoom_level]);
+    return false;
+  }
+
+  if (x11->xfont)
+    XftFontClose(x11->dpy, x11->xfont);
+
+  x11->xfont = new_font;
+  x11->font_width = new_font->max_advance_width;
+  x11->font_height = new_font->ascent + new_font->descent;
+  x11->zoom_level = zoom_level;
+
+  return true;
+}
+
+bool x11_resize(struct X11 *x11, struct PTY *pty, int new_w, int new_h) {
+  // Compute new grid dimensions in characters
+  int new_buf_w = new_w / x11->font_width;
+  int new_buf_h = new_h / x11->font_height;
+
+  if (new_buf_w < 1)
+    new_buf_w = 1;
+  if (new_buf_h < 1)
+    new_buf_h = 1;
+
+  if (new_buf_w == x11->buf_w && new_buf_h == x11->buf_h)
+    return true; // nothing changed
+
+  // Allocate new buffer, zeroed out
+  char *new_buf = calloc(new_buf_w * new_buf_h, 1);
+  if (!new_buf) {
+    perror("calloc");
+    return false;
+  }
+
+  // Copy old content, clipping to new dimensions
+  int copy_h = x11->buf_h < new_buf_h ? x11->buf_h : new_buf_h;
+  int copy_w = x11->buf_w < new_buf_w ? x11->buf_w : new_buf_w;
+  for (int y = 0; y < copy_h; y++)
+    memcpy(&new_buf[y * new_buf_w], &x11->buf[y * x11->buf_w], copy_w);
+
+  free(x11->buf);
+  x11->buf = new_buf;
+  x11->buf_w = new_buf_w;
+  x11->buf_h = new_buf_h;
+  x11->w = new_w;
+  x11->h = new_h;
+
+  // Clamp cursor inside new buffer
+  if (x11->buf_x >= x11->buf_w)
+    x11->buf_x = x11->buf_w - 1;
+  if (x11->buf_y >= x11->buf_h)
+    x11->buf_y = x11->buf_h - 1;
+
+  // Notify the PTY/shell of new size
+  return term_set_size(pty, x11);
+}
+
+/* Change zoom by delta steps; re-fit grid to current window size. */
+void x11_zoom(struct X11 *x11, struct PTY *pty, int delta) {
+  int new_level = x11->zoom_level + delta;
+  if (new_level < ZOOM_MIN || new_level > ZOOM_MAX)
+    return;
+
+  if (!x11_set_font(x11, new_level))
+    return;
+
+  // Refit the character grid to the existing window dimensions
+  x11_resize(x11, pty, x11->w, x11->h);
+}
+
+void x11_key(XKeyEvent *ev, struct PTY *pty, struct X11 *x11) {
   char buf[32];
   int i, num;
   KeySym ksym;
 
   num = XLookupString(ev, buf, sizeof buf, &ksym, 0);
+
+  bool ctrl = (ev->state & ControlMask);
+
+  /* Zoom shortcuts: Ctrl+Plus / Ctrl+Equal = zoom in
+                     Ctrl+Minus             = zoom out
+                     Ctrl+0                 = reset zoom   */
+  if (ctrl) {
+    if (ksym == XK_equal || ksym == XK_plus) {
+      x11_zoom(x11, pty, +1);
+      return;
+    }
+    if (ksym == XK_minus) {
+      x11_zoom(x11, pty, -1);
+      return;
+    }
+    if (ksym == XK_0) {
+      x11_zoom(x11, pty, ZOOM_DEFAULT - x11->zoom_level);
+      return;
+    }
+  }
 
   switch (ksym) {
   case XK_Up:
@@ -142,8 +258,9 @@ void x11_redraw(struct X11 *x11) {
       buf[0] = x11->buf[y * x11->buf_w + x];
       if (!iscntrl(buf[0])) {
         // draw one character
-        XDrawString(x11->dpy, x11->termwin, x11->termgc, x * x11->font_width,
-                    y * x11->font_height + x11->xfont->ascent, buf, 1);
+        XftDrawString8(
+            x11->xdraw, &x11->col_xft_fg, x11->xfont, x * x11->font_width,
+            y * x11->font_height + x11->xfont->ascent, (FcChar8 *)buf, 1);
       }
     }
   }
@@ -156,51 +273,13 @@ void x11_redraw(struct X11 *x11) {
   XSync(x11->dpy, False);
 }
 
-bool x11_resize(struct X11 *x11, struct PTY *pty, int new_w, int new_h) {
-  // Compute new grid dimensions in characters
-  int new_buf_w = new_w / x11->font_width;
-  int new_buf_h = new_h / x11->font_height;
-
-  if (new_buf_w == x11->buf_w && new_buf_h == x11->buf_h)
-    return true; // nothing changed
-
-  // Allocate new buffer, zeroed out
-  char *new_buf = calloc(new_buf_w * new_buf_h, 1);
-  if (!new_buf) {
-    perror("calloc");
-    return false;
-  }
-
-  // Copy old content, clipping to new dimensions
-  int copy_h = x11->buf_h < new_buf_h ? x11->buf_h : new_buf_h;
-  int copy_w = x11->buf_w < new_buf_w ? x11->buf_w : new_buf_w;
-  for (int y = 0; y < copy_h; y++)
-    memcpy(&new_buf[y * new_buf_w], &x11->buf[y * x11->buf_w], copy_w);
-
-  free(x11->buf);
-  x11->buf = new_buf;
-  x11->buf_w = new_buf_w;
-  x11->buf_h = new_buf_h;
-  x11->w = new_w;
-  x11->h = new_h;
-
-  // Clamp cursor inside new buffer
-  if (x11->buf_x >= x11->buf_w)
-    x11->buf_x = x11->buf_w - 1;
-  if (x11->buf_y >= x11->buf_h)
-    x11->buf_y = x11->buf_h - 1;
-
-  // Notify the PTY/shell of new size
-  return term_set_size(pty, x11);
-}
-
 bool x11_setup(struct X11 *x11) {
   Colormap cmap;
   XColor color;
   XSetWindowAttributes wa = {
       .background_pixmap = ParentRelative,
-      .event_mask =
-          KeyPressMask | KeyReleaseMask | ExposureMask | StructureNotifyMask,
+      .event_mask = KeyPressMask | KeyReleaseMask | ExposureMask |
+                    StructureNotifyMask | ButtonPressMask,
   };
 
   x11->dpy = XOpenDisplay(NULL);
@@ -212,14 +291,6 @@ bool x11_setup(struct X11 *x11) {
   x11->screen = DefaultScreen(x11->dpy);
   x11->root = RootWindow(x11->dpy, x11->screen);
   x11->fd = ConnectionNumber(x11->dpy);
-
-  x11->xfont = XLoadQueryFont(x11->dpy, "fixed");
-  if (x11->xfont == NULL) {
-    fprintf(stderr, "Could not load font\n");
-    return false;
-  }
-  x11->font_width = XTextWidth(x11->xfont, "m", 1);
-  x11->font_height = x11->xfont->ascent + x11->xfont->descent;
 
   cmap = DefaultColormap(x11->dpy, x11->screen);
 
@@ -245,18 +316,44 @@ bool x11_setup(struct X11 *x11) {
     return false;
   }
 
-  x11->w = x11->buf_w * x11->font_width;
-  x11->h = x11->buf_h * x11->font_height;
-
   x11->termwin = XCreateWindow(
-      x11->dpy, x11->root, 0, 0, x11->w, x11->h, 0,
+      x11->dpy, x11->root, 0, 0, 640, 400, 0,
       DefaultDepth(x11->dpy, x11->screen), CopyFromParent,
       DefaultVisual(x11->dpy, x11->screen), CWBackPixmap | CWEventMask, &wa);
-  XStoreName(x11->dpy, x11->termwin, "eduterm");
+  XStoreName(x11->dpy, x11->termwin, "dudeterm");
   XMapWindow(x11->dpy, x11->termwin);
   x11->termgc = XCreateGC(x11->dpy, x11->termwin, 0, NULL);
 
+  /* Load the default font now that termgc exists */
+  x11->xfont = NULL;
+  x11->zoom_level = ZOOM_DEFAULT;
+  if (!x11_set_font(x11, ZOOM_DEFAULT)) {
+    fprintf(stderr, "Could not load font: %s\n", zoom_fonts[ZOOM_DEFAULT]);
+    return false;
+  }
+
+  x11->w = x11->buf_w * x11->font_width;
+  x11->h = x11->buf_h * x11->font_height;
+  XResizeWindow(x11->dpy, x11->termwin, x11->w, x11->h);
+
   XSync(x11->dpy, False);
+
+  XRenderColor render_fg = {
+      .red = 0xaaaa, .green = 0xaaaa, .blue = 0xaaaa, .alpha = 0xffff};
+  if (!XftColorAllocValue(x11->dpy, DefaultVisual(x11->dpy, x11->screen),
+                          DefaultColormap(x11->dpy, x11->screen), &render_fg,
+                          &x11->col_xft_fg)) {
+    fprintf(stderr, "Could not allocate Xft fg color\n");
+    return false;
+  }
+
+  x11->xdraw = XftDrawCreate(x11->dpy, x11->termwin,
+                             DefaultVisual(x11->dpy, x11->screen),
+                             DefaultColormap(x11->dpy, x11->screen));
+  if (!x11->xdraw) {
+    fprintf(stderr, "Could not create XftDraw\n");
+    return false;
+  }
 
   return true;
 }
@@ -554,8 +651,21 @@ int run(struct PTY *pty, struct X11 *x11) {
           x11_redraw(x11);
           break;
         case KeyPress:
-          x11_key(&ev.xkey, pty);
+          x11_key(&ev.xkey, pty, x11);
           break;
+        case ButtonPress: {
+          /* Ctrl+scroll wheel: Button4 = scroll up (zoom in),
+                                Button5 = scroll down (zoom out) */
+          XButtonEvent *be = &ev.xbutton;
+          if (be->state & ControlMask) {
+            if (be->button == Button4)
+              x11_zoom(x11, pty, +1);
+            else if (be->button == Button5)
+              x11_zoom(x11, pty, -1);
+            x11_redraw(x11);
+          }
+          break;
+        }
         case ConfigureNotify: {
           XConfigureEvent *ce = &ev.xconfigure;
           if (ce->width != x11->w || ce->height != x11->h) {
@@ -577,7 +687,7 @@ int run(struct PTY *pty, struct X11 *x11) {
 
 int main() {
   struct PTY pty;
-  struct X11 x11;
+  struct X11 x11 = {0};
 
   if (!x11_setup(&x11))
     return 1;

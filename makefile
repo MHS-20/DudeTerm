@@ -1,8 +1,9 @@
 CC      = gcc
 CFLAGS  = -Wall -Wextra -std=gnu99
 DBGFLAGS= -g3 -fsanitize=address,undefined 
-LDLIBS += `pkg-config --libs x11`
-CFLAGS += `pkg-config --cflags x11`
+LDLIBS += $(shell pkg-config --libs x11 xft) -lXft -lfontconfig
+CFLAGS += $(shell pkg-config --cflags x11 xft)
+
 
 TARGET  = dudeterm
 SRC     = dudeterm.c
