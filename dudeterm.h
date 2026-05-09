@@ -7,6 +7,7 @@
 #include <X11/Xft/Xft.h>
 #include <X11/Xlib.h>
 #include <stdbool.h>
+#include <stdint.h>
 
 #define SHELL "/bin/bash"
 
@@ -28,6 +29,26 @@ struct PTY {
   int  rbuf_w; /* write position */
 };
 
+/* Terminal cell attributes */
+#define ATTR_BOLD    (1 << 0)
+#define ATTR_REVERSE (1 << 1)
+
+/* Sentinel meaning "use terminal default colour" */
+#define COLOR_DEFAULT 256
+
+typedef struct {
+  char ch;
+  unsigned short fg;   /* 0-255 palette index, or COLOR_DEFAULT */
+  unsigned short bg;
+  unsigned char  attr; /* ATTR_* bitmask */
+} Cell;
+
+/* Current SGR pen state (lives in vt.c as a static) */
+typedef struct {
+  unsigned short fg, bg;
+  unsigned char  attr;
+} Pen;
+
 struct X11 {
   int fd;
   Display *dpy;
@@ -43,11 +64,14 @@ struct X11 {
   XftDraw *xdraw;
   XftColor col_xft_fg;
 
+  /* 256-colour palette (indices 0-255) + 2 default slots (256=fg, 257=bg) */
+  XftColor palette[258];
+
   int font_width;
   int font_height;
   int zoom_level;
 
-  char *buf; /* grid */
+  Cell *buf;   /* grid */
   bool *dirty; /* one flag per cell; set when cell content changes */
   int buf_w, buf_h;
   int buf_x, buf_y;
