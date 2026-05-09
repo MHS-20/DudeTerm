@@ -14,7 +14,7 @@
 #include <sys/types.h>
 #include <termios.h>
 #include <unistd.h>
-#define SHELL "/bin/dash"
+#define SHELL "/bin/bash"
 
 struct PTY {
   int master, slave;
@@ -319,52 +319,180 @@ int run(struct PTY *pty, struct X11 *x11) {
 
     if (FD_ISSET(pty->master, &readable)) {
       if (read(pty->master, buf, 1) <= 0) {
-        perror("child read");
+        fprintf(stderr, "Nothing to read from child: ");
+        perror(NULL);
         return 1;
       }
 
-      // Start of escape sequence
       if (buf[0] == '\x1b') {
-        char seq[16];
+        // --- escape sequence ---
+        char seq[64];
         int slen = 0;
         seq[slen++] = '\x1b';
 
-        // read the '[' or 'O'
         if (read(pty->master, &seq[slen], 1) > 0) {
           slen++;
-          // read until we hit the final byte (a letter or ~)
-          while (slen < (int)sizeof(seq) - 1) {
-            if (read(pty->master, &seq[slen], 1) <= 0)
-              break;
-            char c = seq[slen++];
-            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '~')
-              break;
+          if (seq[1] == '[' || seq[1] == '(' || seq[1] == ')' ||
+              seq[1] == 'O') {
+            while (slen < (int)sizeof(seq) - 1) {
+              if (read(pty->master, &seq[slen], 1) <= 0)
+                break;
+              char c = seq[slen++];
+              // CSI final byte is in range 0x40-0x7E
+              if (c >= 0x40 && c <= 0x7e)
+                break;
+            }
+          } else if (seq[1] == ']') {
+            // OSC sequence: read until BEL (\x07) or ST (\x1b\\)
+            char osc[256];
+            int olen = 0;
+            while (olen < (int)sizeof(osc) - 1) {
+              char c;
+              if (read(pty->master, &c, 1) <= 0)
+                break;
+              if (c == '\x07')
+                break;           // BEL terminates
+              if (c == '\x1b') { // ESC \ (ST) terminates
+                char next;
+                read(pty->master, &next, 1);
+                break;
+              }
+              osc[olen++] = c;
+            }
+            osc[olen] = '\0';
+            // Could parse osc here for title setting via XStoreName, for now
+            // ignore
           }
         }
 
-        // Now interpret the sequence
         if (seq[1] == '[') {
-          if (seq[2] == 'A' && x11->buf_y > 0)
-            x11->buf_y--; // up
-          else if (seq[2] == 'B' && x11->buf_y < x11->buf_h - 1)
-            x11->buf_y++; // down
-          else if (seq[2] == 'C' && x11->buf_x < x11->buf_w - 1)
-            x11->buf_x++; // right
-          else if (seq[2] == 'D' && x11->buf_x > 0)
-            x11->buf_x--;           // left
-          else if (seq[2] == 'K') { // erase to end of line
+          char final = seq[slen - 1];
+
+          if (final == 'A') {
+            // cursor up
+            if (x11->buf_y > 0)
+              x11->buf_y--;
+
+          } else if (final == 'B') {
+            // cursor down
+            if (x11->buf_y < x11->buf_h - 1)
+              x11->buf_y++;
+
+          } else if (final == 'C') {
+            // cursor right
+            if (x11->buf_x < x11->buf_w - 1)
+              x11->buf_x++;
+
+          } else if (final == 'D') {
+            // cursor left
+            if (x11->buf_x > 0)
+              x11->buf_x--;
+
+          } else if (final == 'K') {
+            // erase to end of line
             memset(&x11->buf[x11->buf_y * x11->buf_w + x11->buf_x], 0,
                    x11->buf_w - x11->buf_x);
-          } else if (seq[2] == '2' && seq[3] == 'J') { // clear screen
-            memset(x11->buf, 0, x11->buf_w * x11->buf_h);
-            x11->buf_x = x11->buf_y = 0;
-          } else if (seq[2] == 'H') { // cursor home
-            x11->buf_x = x11->buf_y = 0;
+
+          } else if (final == 'J') {
+            // erase display: \x1b[J or \x1b[0J = below, \x1b[2J = all
+            int mode = 0;
+            sscanf(&seq[2], "%d", &mode);
+            if (mode == 2 || mode == 3) {
+              memset(x11->buf, 0, x11->buf_w * x11->buf_h);
+              x11->buf_x = x11->buf_y = 0;
+            } else if (mode == 0) {
+              // clear from cursor to end of screen
+              memset(&x11->buf[x11->buf_y * x11->buf_w + x11->buf_x], 0,
+                     x11->buf_w * x11->buf_h -
+                         (x11->buf_y * x11->buf_w + x11->buf_x));
+            } else if (mode == 1) {
+              // clear from beginning to cursor
+              memset(x11->buf, 0, x11->buf_y * x11->buf_w + x11->buf_x);
+            }
+
+          } else if (final == 'H' || final == 'f') {
+            // cursor position: \x1b[row;colH (1-based, default 1;1)
+            int row = 1, col = 1;
+            sscanf(&seq[2], "%d;%d", &row, &col);
+            x11->buf_y = (row > 0 ? row - 1 : 0);
+            x11->buf_x = (col > 0 ? col - 1 : 0);
+            if (x11->buf_y >= x11->buf_h)
+              x11->buf_y = x11->buf_h - 1;
+            if (x11->buf_x >= x11->buf_w)
+              x11->buf_x = x11->buf_w - 1;
+
+          } else if (final == 'P') {
+            // delete characters: \x1b[nP
+            int n = 1;
+            sscanf(&seq[2], "%d", &n);
+            int rest = x11->buf_w - x11->buf_x - n;
+            if (rest > 0)
+              memmove(&x11->buf[x11->buf_y * x11->buf_w + x11->buf_x],
+                      &x11->buf[x11->buf_y * x11->buf_w + x11->buf_x + n],
+                      rest);
+            memset(&x11->buf[x11->buf_y * x11->buf_w + x11->buf_w - n], 0, n);
+
+          } else if (final == '@') {
+            // insert blank characters: \x1b[n@
+            int n = 1;
+            sscanf(&seq[2], "%d", &n);
+            int rest = x11->buf_w - x11->buf_x - n;
+            if (rest > 0)
+              memmove(&x11->buf[x11->buf_y * x11->buf_w + x11->buf_x + n],
+                      &x11->buf[x11->buf_y * x11->buf_w + x11->buf_x], rest);
+            memset(&x11->buf[x11->buf_y * x11->buf_w + x11->buf_x], ' ', n);
+
+          } else if (final == 'm') {
+            // SGR: colors/attributes — ignore (no color support yet)
+
+          } else if (final == 'h' || final == 'l') {
+            // private mode set/reset (e.g. \x1b[?25h cursor visible) — ignore
+
+          } else if (final == 'r') {
+            // set scrolling region — ignore for now
+
+          } else if (final == 'X') {
+            // erase n characters
+            int n = 1;
+            sscanf(&seq[2], "%d", &n);
+            if (x11->buf_x + n > x11->buf_w)
+              n = x11->buf_w - x11->buf_x;
+            memset(&x11->buf[x11->buf_y * x11->buf_w + x11->buf_x], 0, n);
+
+          } else if (final == 'd') {
+            // move cursor to absolute row: \x1b[nD
+            int row = 1;
+            sscanf(&seq[2], "%d", &row);
+            x11->buf_y = (row > 0 ? row - 1 : 0);
+            if (x11->buf_y >= x11->buf_h)
+              x11->buf_y = x11->buf_h - 1;
+          }
+
+        } else if (seq[1] == 'O') {
+          // SS3 sequences (numpad / function keys in some terminals)
+          char final = seq[2];
+          if (final == 'A' && x11->buf_y > 0)
+            x11->buf_y--;
+          else if (final == 'B' && x11->buf_y < x11->buf_h - 1)
+            x11->buf_y++;
+          else if (final == 'C' && x11->buf_x < x11->buf_w - 1)
+            x11->buf_x++;
+          else if (final == 'D' && x11->buf_x > 0)
+            x11->buf_x--;
+
+        } else if (seq[1] == 'M') {
+          // reverse index: scroll down if at top
+          if (x11->buf_y == 0) {
+            memmove(&x11->buf[x11->buf_w], x11->buf,
+                    x11->buf_w * (x11->buf_h - 1));
+            memset(x11->buf, 0, x11->buf_w);
+          } else {
+            x11->buf_y--;
           }
         }
 
       } else if (buf[0] == '\x08' || buf[0] == '\x7f') {
-        // Backspace: move left and clear
+        // backspace
         if (x11->buf_x > 0) {
           x11->buf_x--;
           x11->buf[x11->buf_y * x11->buf_w + x11->buf_x] = 0;
@@ -376,22 +504,39 @@ int run(struct PTY *pty, struct X11 *x11) {
       } else if (buf[0] == '\n') {
         if (!just_wrapped) {
           x11->buf_y++;
-          just_wrapped = false;
         }
+        just_wrapped = false;
+
+      } else if (buf[0] == '\t') {
+        // tab: advance to next 8-column tab stop
+        int tab = ((x11->buf_x / 8) + 1) * 8;
+        if (tab >= x11->buf_w)
+          tab = x11->buf_w - 1;
+        while (x11->buf_x < tab)
+          x11->buf[x11->buf_y * x11->buf_w + x11->buf_x++] = ' ';
+
+      } else if (buf[0] == '\x07') {
+        // BEL — ignore (could call XBell here)
+
+      } else if (buf[0] == '\x0f' || buf[0] == '\x0e') {
+        // shift in/out character set — ignore
 
       } else {
-        x11->buf[x11->buf_y * x11->buf_w + x11->buf_x] = buf[0];
-        x11->buf_x++;
-        if (x11->buf_x >= x11->buf_w) {
-          x11->buf_x = 0;
-          x11->buf_y++;
-          just_wrapped = true;
-        } else {
-          just_wrapped = false;
+        // normal printable character
+        if (buf[0] >= 0x20) {
+          x11->buf[x11->buf_y * x11->buf_w + x11->buf_x] = buf[0];
+          x11->buf_x++;
+          if (x11->buf_x >= x11->buf_w) {
+            x11->buf_x = 0;
+            x11->buf_y++;
+            just_wrapped = true;
+          } else {
+            just_wrapped = false;
+          }
         }
       }
 
-      // scroll if needed
+      // scroll if cursor went past last line
       if (x11->buf_y >= x11->buf_h) {
         memmove(x11->buf, &x11->buf[x11->buf_w], x11->buf_w * (x11->buf_h - 1));
         x11->buf_y = x11->buf_h - 1;
@@ -418,8 +563,8 @@ int run(struct PTY *pty, struct X11 *x11) {
               fprintf(stderr, "resize failed\n");
               return 1;
             }
-            x11_redraw(x11);
           }
+          x11_redraw(x11);
           break;
         }
         }
