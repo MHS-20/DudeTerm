@@ -90,3 +90,12 @@ bool spawn(struct PTY *pty) {
   perror("fork");
   return false;
 }
+
+/* Drain one byte from the read-ahead buffer; if empty, read directly. */
+ssize_t pty_getc(struct PTY *pty, char *out) {
+  if (pty->rbuf_r < pty->rbuf_w) {
+    *out = pty->rbuf[pty->rbuf_r++];
+    return 1;
+  }
+  return read(pty->master, out, 1);
+}

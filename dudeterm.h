@@ -17,8 +17,15 @@
 
 extern const char *zoom_fonts[];
 
+#define PTY_RBUF_SIZE 4096
+
 struct PTY {
   int master, slave;
+
+  /* read-ahead buffer: main.c batch-reads here; pty_getc() drains it */
+  char rbuf[PTY_RBUF_SIZE];
+  int  rbuf_r; /* read  position */
+  int  rbuf_w; /* write position */
 };
 
 struct X11 {
@@ -41,14 +48,17 @@ struct X11 {
   int zoom_level;
 
   char *buf; /* grid */
+  bool *dirty; /* one flag per cell; set when cell content changes */
   int buf_w, buf_h;
   int buf_x, buf_y;
+  int last_cx, last_cy; /* cursor position from last redraw */
 };
 
 /* pty.c */
 bool pt_pair(struct PTY *pty);
 bool term_set_size(struct PTY *pty, struct X11 *x11);
 bool spawn(struct PTY *pty);
+ssize_t pty_getc(struct PTY *pty, char *out); /* read one byte, buffer-aware */
 
 /* x11.c */
 bool x11_setup(struct X11 *x11);

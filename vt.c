@@ -9,14 +9,23 @@ void x11_redraw(struct X11 *x11) {
   int x, y;
   char buf[1];
 
-  /* clear window */
-  XSetForeground(x11->dpy, x11->termgc, x11->col_bg);
-  XFillRectangle(x11->dpy, x11->termwin, x11->termgc, 0, 0, x11->w, x11->h);
+  /* Mark old cursor cell dirty so it gets repainted without the cursor block */
+  x11->dirty[x11->last_cy * x11->buf_w + x11->last_cx] = true;
 
-  XSetForeground(x11->dpy, x11->termgc, x11->col_fg);
   for (y = 0; y < x11->buf_h; y++) {
     for (x = 0; x < x11->buf_w; x++) {
-      buf[0] = x11->buf[y * x11->buf_w + x];
+      int idx = y * x11->buf_w + x;
+      if (!x11->dirty[idx])
+        continue;
+      x11->dirty[idx] = false;
+
+      /* erase cell */
+      XSetForeground(x11->dpy, x11->termgc, x11->col_bg);
+      XFillRectangle(x11->dpy, x11->termwin, x11->termgc,
+                     x * x11->font_width, y * x11->font_height,
+                     x11->font_width, x11->font_height);
+
+      buf[0] = x11->buf[idx];
       if (!iscntrl(buf[0])) {
         XftDrawString8(
             x11->xdraw, &x11->col_xft_fg, x11->xfont, x * x11->font_width,
@@ -30,6 +39,8 @@ void x11_redraw(struct X11 *x11) {
   XFillRectangle(x11->dpy, x11->termwin, x11->termgc,
                  x11->buf_x * x11->font_width, x11->buf_y * x11->font_height,
                  x11->font_width, x11->font_height);
+  x11->last_cx = x11->buf_x;
+  x11->last_cy = x11->buf_y;
 
   XSync(x11->dpy, False);
 }
@@ -42,11 +53,11 @@ void vt_process_byte(struct X11 *x11, struct PTY *pty, char c,
     int slen = 0;
     seq[slen++] = '\x1b';
 
-    if (read(pty->master, &seq[slen], 1) > 0) {
+    if (pty_getc(pty, &seq[slen]) > 0) {
       slen++;
       if (seq[1] == '[' || seq[1] == '(' || seq[1] == ')' || seq[1] == 'O') {
         while (slen < (int)sizeof(seq) - 1) {
-          if (read(pty->master, &seq[slen], 1) <= 0)
+          if (pty_getc(pty, &seq[slen]) <= 0)
             break;
           char ch = seq[slen++];
           /* CSI final byte is in range 0x40-0x7E */
@@ -59,13 +70,13 @@ void vt_process_byte(struct X11 *x11, struct PTY *pty, char c,
         int olen = 0;
         while (olen < (int)sizeof(osc) - 1) {
           char ch;
-          if (read(pty->master, &ch, 1) <= 0)
+          if (pty_getc(pty, &ch) <= 0)
             break;
           if (ch == '\x07')
             break; /* BEL terminates */
           if (ch == '\x1b') {
             char next;
-            read(pty->master, &next, 1); /* consume the \ of ST */
+            pty_getc(pty, &next); /* consume the \ of ST */
             break;
           }
           osc[olen++] = ch;
@@ -98,6 +109,8 @@ void vt_process_byte(struct X11 *x11, struct PTY *pty, char c,
         /* erase to end of line */
         memset(&x11->buf[x11->buf_y * x11->buf_w + x11->buf_x], 0,
                x11->buf_w - x11->buf_x);
+        memset(&x11->dirty[x11->buf_y * x11->buf_w + x11->buf_x], 1,
+               (x11->buf_w - x11->buf_x) * sizeof(bool));
 
       } else if (final == 'J') {
         /* erase display: \x1b[J or \x1b[0J = below, \x1b[2J = all */
@@ -113,6 +126,7 @@ void vt_process_byte(struct X11 *x11, struct PTY *pty, char c,
         } else if (mode == 1) {
           memset(x11->buf, 0, x11->buf_y * x11->buf_w + x11->buf_x);
         }
+        memset(x11->dirty, 1, x11->buf_w * x11->buf_h * sizeof(bool));
 
       } else if (final == 'H' || final == 'f') {
         /* cursor position: \x1b[row;colH (1-based, default 1;1) */
@@ -181,6 +195,7 @@ void vt_process_byte(struct X11 *x11, struct PTY *pty, char c,
         memmove(&x11->buf[x11->buf_w], x11->buf,
                 x11->buf_w * (x11->buf_h - 1));
         memset(x11->buf, 0, x11->buf_w);
+        memset(x11->dirty, 1, x11->buf_w * x11->buf_h * sizeof(bool));
       } else {
         x11->buf_y--;
       }
@@ -190,7 +205,9 @@ void vt_process_byte(struct X11 *x11, struct PTY *pty, char c,
     /* backspace */
     if (x11->buf_x > 0) {
       x11->buf_x--;
-      x11->buf[x11->buf_y * x11->buf_w + x11->buf_x] = 0;
+      int idx = x11->buf_y * x11->buf_w + x11->buf_x;
+      x11->buf[idx] = 0;
+      x11->dirty[idx] = true;
     }
 
   } else if (c == '\r') {
@@ -217,7 +234,8 @@ void vt_process_byte(struct X11 *x11, struct PTY *pty, char c,
   } else {
     /* normal printable character */
     if (c >= 0x20) {
-      x11->buf[x11->buf_y * x11->buf_w + x11->buf_x] = c;
+      int idx = x11->buf_y * x11->buf_w + x11->buf_x;
+      if (x11->buf[idx] != c) { x11->buf[idx] = c; x11->dirty[idx] = true; }
       x11->buf_x++;
       if (x11->buf_x >= x11->buf_w) {
         x11->buf_x = 0;
@@ -234,5 +252,6 @@ void vt_process_byte(struct X11 *x11, struct PTY *pty, char c,
     memmove(x11->buf, &x11->buf[x11->buf_w], x11->buf_w * (x11->buf_h - 1));
     x11->buf_y = x11->buf_h - 1;
     memset(&x11->buf[x11->buf_y * x11->buf_w], 0, x11->buf_w);
+    memset(x11->dirty, 1, x11->buf_w * x11->buf_h * sizeof(bool));
   }
 }

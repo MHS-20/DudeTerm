@@ -51,8 +51,8 @@ int run(struct PTY *pty, struct X11 *x11) {
   int maxfd;
   fd_set readable;
   XEvent ev;
-  char buf[1];
   bool just_wrapped = false;
+  bool need_redraw  = false;
 
   maxfd = pty->master > x11->fd ? pty->master : x11->fd;
 
@@ -67,13 +67,19 @@ int run(struct PTY *pty, struct X11 *x11) {
     }
 
     if (FD_ISSET(pty->master, &readable)) {
-      if (read(pty->master, buf, 1) <= 0) {
+      pty->rbuf_r = 0;
+      ssize_t n = read(pty->master, pty->rbuf, PTY_RBUF_SIZE);
+      if (n <= 0) {
         fprintf(stderr, "Nothing to read from child: ");
         perror(NULL);
         return 1;
       }
-      vt_process_byte(x11, pty, buf[0], &just_wrapped);
-      x11_redraw(x11);
+      pty->rbuf_w = (int)n;
+      while (pty->rbuf_r < pty->rbuf_w) {
+        char c = pty->rbuf[pty->rbuf_r++];
+        vt_process_byte(x11, pty, c, &just_wrapped);
+      }
+      need_redraw = true;
     }
 
     if (FD_ISSET(x11->fd, &readable)) {
@@ -81,13 +87,12 @@ int run(struct PTY *pty, struct X11 *x11) {
         XNextEvent(x11->dpy, &ev);
         switch (ev.type) {
         case Expose:
-          x11_redraw(x11);
+          need_redraw = true;
           break;
         case KeyPress:
           x11_key(&ev.xkey, pty, x11);
           break;
         case ButtonPress: {
-          /* Ctrl+scroll wheel: Button4 = zoom in, Button5 = zoom out */
           XButtonEvent *be = &ev.xbutton;
           if (be->state & ControlMask) {
             if (be->button == Button4) x11_zoom(x11, pty, +1);
@@ -104,11 +109,16 @@ int run(struct PTY *pty, struct X11 *x11) {
               return 1;
             }
           }
-          x11_redraw(x11);
+          need_redraw = true;
           break;
         }
         }
       }
+    }
+
+    if (need_redraw) {
+      x11_redraw(x11);
+      need_redraw = false;
     }
   }
 

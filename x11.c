@@ -46,6 +46,9 @@ bool x11_resize(struct X11 *x11, struct PTY *pty, int new_w, int new_h) {
     perror("calloc");
     return false;
   }
+  bool *new_dirty = malloc(new_buf_w * new_buf_h * sizeof(bool));
+  if (!new_dirty) { perror("malloc"); free(new_buf); return false; }
+  memset(new_dirty, 1, new_buf_w * new_buf_h * sizeof(bool));
 
   int copy_h = x11->buf_h < new_buf_h ? x11->buf_h : new_buf_h;
   int copy_w = x11->buf_w < new_buf_w ? x11->buf_w : new_buf_w;
@@ -53,7 +56,9 @@ bool x11_resize(struct X11 *x11, struct PTY *pty, int new_w, int new_h) {
     memcpy(&new_buf[y * new_buf_w], &x11->buf[y * x11->buf_w], copy_w);
 
   free(x11->buf);
+  free(x11->dirty);
   x11->buf = new_buf;
+  x11->dirty = new_dirty;
   x11->buf_w = new_buf_w;
   x11->buf_h = new_buf_h;
   x11->w = new_w;
@@ -118,6 +123,10 @@ bool x11_setup(struct X11 *x11) {
     perror("calloc");
     return false;
   }
+  x11->dirty = malloc(x11->buf_w * x11->buf_h * sizeof(bool));
+  if (!x11->dirty) { perror("malloc"); return false; }
+  memset(x11->dirty, 1, x11->buf_w * x11->buf_h * sizeof(bool));
+  x11->last_cx = 0; x11->last_cy = 0;
 
   x11->termwin = XCreateWindow(
       x11->dpy, x11->root, 0, 0, 640, 400, 0,
