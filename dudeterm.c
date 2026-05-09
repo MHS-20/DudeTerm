@@ -1,4 +1,5 @@
 #define _XOPEN_SOURCE 600
+#define _DEFAULT_SOURCE
 #include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <ctype.h>
@@ -94,8 +95,35 @@ void x11_key(XKeyEvent *ev, struct PTY *pty) {
   int i, num;
   KeySym ksym;
 
-  // forward keyboard input to PTY
   num = XLookupString(ev, buf, sizeof buf, &ksym, 0);
+
+  switch (ksym) {
+  case XK_Up:
+    write(pty->master, "\x1b[A", 3);
+    return;
+  case XK_Down:
+    write(pty->master, "\x1b[B", 3);
+    return;
+  case XK_Right:
+    write(pty->master, "\x1b[C", 3);
+    return;
+  case XK_Left:
+    write(pty->master, "\x1b[D", 3);
+    return;
+  case XK_Delete:
+    write(pty->master, "\x1b[3~", 4);
+    return;
+  case XK_BackSpace:
+    write(pty->master, "\x7f", 1);
+    return;
+  case XK_Home:
+    write(pty->master, "\x1b[H", 3);
+    return;
+  case XK_End:
+    write(pty->master, "\x1b[F", 3);
+    return;
+  }
+
   for (i = 0; i < num; i++)
     write(pty->master, &buf[i], 1);
 }
@@ -128,12 +156,51 @@ void x11_redraw(struct X11 *x11) {
   XSync(x11->dpy, False);
 }
 
+bool x11_resize(struct X11 *x11, struct PTY *pty, int new_w, int new_h) {
+  // Compute new grid dimensions in characters
+  int new_buf_w = new_w / x11->font_width;
+  int new_buf_h = new_h / x11->font_height;
+
+  if (new_buf_w == x11->buf_w && new_buf_h == x11->buf_h)
+    return true; // nothing changed
+
+  // Allocate new buffer, zeroed out
+  char *new_buf = calloc(new_buf_w * new_buf_h, 1);
+  if (!new_buf) {
+    perror("calloc");
+    return false;
+  }
+
+  // Copy old content, clipping to new dimensions
+  int copy_h = x11->buf_h < new_buf_h ? x11->buf_h : new_buf_h;
+  int copy_w = x11->buf_w < new_buf_w ? x11->buf_w : new_buf_w;
+  for (int y = 0; y < copy_h; y++)
+    memcpy(&new_buf[y * new_buf_w], &x11->buf[y * x11->buf_w], copy_w);
+
+  free(x11->buf);
+  x11->buf = new_buf;
+  x11->buf_w = new_buf_w;
+  x11->buf_h = new_buf_h;
+  x11->w = new_w;
+  x11->h = new_h;
+
+  // Clamp cursor inside new buffer
+  if (x11->buf_x >= x11->buf_w)
+    x11->buf_x = x11->buf_w - 1;
+  if (x11->buf_y >= x11->buf_h)
+    x11->buf_y = x11->buf_h - 1;
+
+  // Notify the PTY/shell of new size
+  return term_set_size(pty, x11);
+}
+
 bool x11_setup(struct X11 *x11) {
   Colormap cmap;
   XColor color;
   XSetWindowAttributes wa = {
       .background_pixmap = ParentRelative,
-      .event_mask = KeyPressMask | KeyReleaseMask | ExposureMask,
+      .event_mask =
+          KeyPressMask | KeyReleaseMask | ExposureMask | StructureNotifyMask,
   };
 
   x11->dpy = XOpenDisplay(NULL);
@@ -168,11 +235,6 @@ bool x11_setup(struct X11 *x11) {
   }
   x11->col_fg = color.pixel;
 
-  /* The terminal will have a fixed size of 80x25 cells. This is an
-   * arbitrary number. No resizing has been implemented and child
-   * processes can't even ask us for the current size (for now).
-   *
-   * buf_x, buf_y will be the current cursor position. */
   x11->buf_w = 80;
   x11->buf_h = 25;
   x11->buf_x = 0;
@@ -201,7 +263,7 @@ bool x11_setup(struct X11 *x11) {
 
 bool spawn(struct PTY *pty) {
   pid_t p;
-  char *env[] = {"TERM=dumb", NULL};
+  char *env[] = {"TERM=xterm", NULL};
 
   p = fork();
   if (p == 0) {
@@ -218,6 +280,12 @@ bool spawn(struct PTY *pty) {
     dup2(pty->slave, 1);
     dup2(pty->slave, 2);
     close(pty->slave);
+
+    struct termios t;
+    tcgetattr(pty->slave, &t);
+    cfmakeraw(&t);
+    t.c_oflag |= OPOST;
+    tcsetattr(pty->slave, TCSANOW, &t);
 
     execle(SHELL, "-" SHELL, (char *)NULL, env);
     return false;
@@ -251,39 +319,83 @@ int run(struct PTY *pty, struct X11 *x11) {
 
     if (FD_ISSET(pty->master, &readable)) {
       if (read(pty->master, buf, 1) <= 0) {
-        fprintf(stderr, "Nothing to read from child: ");
-        perror(NULL);
+        perror("child read");
         return 1;
       }
 
-      if (buf[0] == '\r') {
-        x11->buf_x = 0;
-      } else {
-        if (buf[0] != '\n') {
-          x11->buf[x11->buf_y * x11->buf_w + x11->buf_x] = buf[0];
-          x11->buf_x++;
+      // Start of escape sequence
+      if (buf[0] == '\x1b') {
+        char seq[16];
+        int slen = 0;
+        seq[slen++] = '\x1b';
 
-          if (x11->buf_x >= x11->buf_w) {
-            x11->buf_x = 0;
-            x11->buf_y++;
-            just_wrapped = true;
-          } else
-            just_wrapped = false;
-        } else if (!just_wrapped) {
-          // We read a newline and we did not just go to the next line
+        // read the '[' or 'O'
+        if (read(pty->master, &seq[slen], 1) > 0) {
+          slen++;
+          // read until we hit the final byte (a letter or ~)
+          while (slen < (int)sizeof(seq) - 1) {
+            if (read(pty->master, &seq[slen], 1) <= 0)
+              break;
+            char c = seq[slen++];
+            if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '~')
+              break;
+          }
+        }
+
+        // Now interpret the sequence
+        if (seq[1] == '[') {
+          if (seq[2] == 'A' && x11->buf_y > 0)
+            x11->buf_y--; // up
+          else if (seq[2] == 'B' && x11->buf_y < x11->buf_h - 1)
+            x11->buf_y++; // down
+          else if (seq[2] == 'C' && x11->buf_x < x11->buf_w - 1)
+            x11->buf_x++; // right
+          else if (seq[2] == 'D' && x11->buf_x > 0)
+            x11->buf_x--;           // left
+          else if (seq[2] == 'K') { // erase to end of line
+            memset(&x11->buf[x11->buf_y * x11->buf_w + x11->buf_x], 0,
+                   x11->buf_w - x11->buf_x);
+          } else if (seq[2] == '2' && seq[3] == 'J') { // clear screen
+            memset(x11->buf, 0, x11->buf_w * x11->buf_h);
+            x11->buf_x = x11->buf_y = 0;
+          } else if (seq[2] == 'H') { // cursor home
+            x11->buf_x = x11->buf_y = 0;
+          }
+        }
+
+      } else if (buf[0] == '\x08' || buf[0] == '\x7f') {
+        // Backspace: move left and clear
+        if (x11->buf_x > 0) {
+          x11->buf_x--;
+          x11->buf[x11->buf_y * x11->buf_w + x11->buf_x] = 0;
+        }
+
+      } else if (buf[0] == '\r') {
+        x11->buf_x = 0;
+
+      } else if (buf[0] == '\n') {
+        if (!just_wrapped) {
           x11->buf_y++;
           just_wrapped = false;
         }
 
-        // if the next line is outside buffer
-        if (x11->buf_y >= x11->buf_h) {
-          memmove(x11->buf, &x11->buf[x11->buf_w],
-                  x11->buf_w * (x11->buf_h - 1));
-          x11->buf_y = x11->buf_h - 1;
-
-          for (i = 0; i < x11->buf_w; i++)
-            x11->buf[x11->buf_y * x11->buf_w + i] = 0;
+      } else {
+        x11->buf[x11->buf_y * x11->buf_w + x11->buf_x] = buf[0];
+        x11->buf_x++;
+        if (x11->buf_x >= x11->buf_w) {
+          x11->buf_x = 0;
+          x11->buf_y++;
+          just_wrapped = true;
+        } else {
+          just_wrapped = false;
         }
+      }
+
+      // scroll if needed
+      if (x11->buf_y >= x11->buf_h) {
+        memmove(x11->buf, &x11->buf[x11->buf_w], x11->buf_w * (x11->buf_h - 1));
+        x11->buf_y = x11->buf_h - 1;
+        memset(&x11->buf[x11->buf_y * x11->buf_w], 0, x11->buf_w);
       }
 
       x11_redraw(x11);
@@ -299,6 +411,17 @@ int run(struct PTY *pty, struct X11 *x11) {
         case KeyPress:
           x11_key(&ev.xkey, pty);
           break;
+        case ConfigureNotify: {
+          XConfigureEvent *ce = &ev.xconfigure;
+          if (ce->width != x11->w || ce->height != x11->h) {
+            if (!x11_resize(x11, pty, ce->width, ce->height)) {
+              fprintf(stderr, "resize failed\n");
+              return 1;
+            }
+            x11_redraw(x11);
+          }
+          break;
+        }
         }
       }
     }
