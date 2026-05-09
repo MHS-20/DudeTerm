@@ -6,7 +6,7 @@ CFLAGS += $(shell pkg-config --cflags x11 xft)
 
 
 TARGET  = dudeterm
-SRC     = dudeterm.c
+SRC     = pty.c x11.c vt.c main.c
 OBJ     = $(SRC:.c=.o)
 
 .PHONY: all
