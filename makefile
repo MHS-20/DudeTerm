@@ -4,9 +4,8 @@ DBGFLAGS= -g3 -fsanitize=address,undefined
 LDLIBS += $(shell pkg-config --libs x11 xft) -lXft -lfontconfig
 CFLAGS += $(shell pkg-config --cflags x11 xft)
 
-
 TARGET  = dudeterm
-SRC     = pty.c x11.c vt.c main.c
+SRC     = src/pty.c src/x11.c src/vt.c src/main.c
 OBJ     = $(SRC:.c=.o)
 
 .PHONY: all
